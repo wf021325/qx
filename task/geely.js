@@ -6,6 +6,7 @@
 签到风控升级处理，请重新获取cookie,青龙也增加了一个参数
 2025-07-05
 修复签到
+2026-12-24 签到新增前置任务「内容点赞」，脚本在签到前自动点赞社区帖子，签到提示"请先完成内容点赞后再签到"时自动补点赞并重试
 
 获取Cookie方法 ，QX开重写，进入【吉利汽车】
 
@@ -33,6 +34,20 @@ const CK_Val = $.toObj(getEnv(_key));
 //$.log($.toStr(CK_Val))
 $.is_debug ='true--';
 $.messages = [];
+
+// ===== 签到前置任务：内容点赞 =====
+const likeCfg = $.toObj(getEnv('geely_like')) || {};
+// 把 appVersion 伪装成 3.44.9，点赞/签到即走直连域名的旧风控分支
+// 可用 geely_like_ver 覆盖(若日后该旧分支被关掉,可试更低的版本号)
+const RISK_VER = String(likeCfg.ver || getEnv('geely_like_ver') || '3.44.9');
+// 默认使用/risk 接口;其余仅作诊断候选,可用 geely_like_api=0/1/2 切换
+const LIKE_APIS = [
+    'https://app.geely.com/api/v2/like/likeOrDisLike/risk',
+    'https://app.geely.com/api/v1/community/like/likeOrDisLike',
+    'https://app.geely.com/api/v2/like/likeOrDisLike'
+];
+const LIKE_CID = 'BLqo2nmmoPgGuJtFDWlUjRI2b1b';
+const LIKE_SALT = "0]3K@'9MK+6Jf";
 
 async function getCk() {
     if ($request && $request.method != 'OPTIONS') {
@@ -66,17 +81,39 @@ async function main() {
     $.appversion = $.appversion ? $.appversion : "3.25.0";
     $.log(`最新版本号：${$.appversion}`);
 
-    const code = await signIn();//签到
-    if (code.includes('token')) {
+    // 优先签到：只有明确提示"需先点赞"时才补点赞,并重试签到
+    // 已签到/签到成功都不再发点赞请求,避免多余的请求
+    let sign = await signIn();
+    if (String(sign?.code || '').includes('token') || /登录|失效/.test(sign?.message || '')) {
+        pushMsg(signText(sign));
         return;
     }// 签到错误停止运行
+    if (String(sign?.code) !== 'success' && /点赞/.test(sign?.message || '')) {
+        $.log(`签到被拦截：${sign.message}，先完成内容点赞再重试签到`);
+        await likeContent();
+        sign = await signIn();
+    }
+    if (/点赞/.test(sign?.message || '')) {
+        $.log(`提示：点赞后签到仍被拦，当前风控版本 ${RISK_VER}；可试 geely_like_ver 调低版本，或 geely_like_api=0/1/2 换接口`);
+    }
+    pushMsg(signText(sign));
+    if (String(sign?.code || '').includes('token')) return;
     await getSignMsg();
     await summary();
 }
 
+function signText(sign) {
+    const msg = sign?.message || '无响应';
+    if (String(sign?.code) === 'success') return '签到：✅签到成功';
+    if (/token|登录|失效/i.test(String(sign?.code || '') + msg)) return '签到：❌登录已失效，请重新获取ck';
+    if (/已签到|重复操作/.test(msg)) return '签到：⚠️今日已签到，无需重复操作';
+    if (/点赞/.test(msg)) return '签到：⚠️需要先点赞内容';
+    if (/频繁/.test(msg)) return '签到：⚠️操作太频繁，稍后再试';
+    return `签到：${msg}`;
+}
+
 // 签到
 async function signIn() {
-    let _msg = '';
     url = `https://app.geely.com/api/v1/userSign/sign/risk`;
     ts = Math.floor((new Date).getTime() / 1000);
     body = `{"cId":"BLqo2nmmoPgGuJtFDWlUjRI2b1b","ts":"${ts}"}`
@@ -104,25 +141,231 @@ async function signIn() {
         "isJailbreak": "false"//越狱
     };*/
     sweet_security_info = {
-        appVersion: $.appversion ,
+        appVersion: RISK_VER,
         deviceUUID: $.devicesn,
         geelyDeviceId: $.devicesn
     }
     headers = {
         "X-Data-Sign": sign,
-        appVersion: $.appversion,
+        appVersion: RISK_VER,
         deviceSN: $.devicesn,
         sweet_security_info: $.toStr(sweet_security_info),
         token: $.token,
         platform: "iOS",
-        "User-Agent": `GLMainProject/${$.appversion} (iPhone; iOS 17.6.1; Scale/2.00)`,
+        "User-Agent": `GLMainProject/${RISK_VER} (iPhone; iOS 17.6.1; Scale/2.00)`,
         "Content-Type": "application/json",
+        "useToken": '1',
+        "gl_app_version": RISK_VER,
+        ...(likeCfg.userId || getEnv('geely_like_user_id') ? {"gl_user_id": String(likeCfg.userId || getEnv('geely_like_user_id'))} : {}),
     };
     const rest = {url, body, headers}
-    let {code, data, message} = await httpRequest(rest);
-    _msg += `签到：${message}`;//{"code":"fail","message":"您已签到,请勿重复操作!"}
-    pushMsg(_msg);
-    return code
+    let {code, data, message} = (await httpRequest(rest)) || {};
+    return {code, message};//{"code":"fail","message":"您已签到,请勿重复操作!"}
+}
+
+// ==================== 内容点赞(签到前置任务) ====================
+// 与签到风控同一套签名：参数按 key 字典序拼接 + salt 后取 MD5，放入 X-Data-Sign
+function makeLikeSign(params) {
+    const ts = String(Math.floor((new Date).getTime() / 1000));// 抓包中 ts 为字符串
+    const p = {...params, ts, cId: LIKE_CID};
+    const str = Object.keys(p).sort().map(k => `${k}=${p[k]}`).join('&') + LIKE_SALT;
+    return {params: p, sign: CryptoJS.MD5(str).toString()};
+}
+
+function baseHeaders() {
+    return {
+        appVersion: RISK_VER,
+        deviceSN: $.devicesn,
+        token: $.token,
+        platform: "iOS",
+        "User-Agent": `GLMainProject/${RISK_VER} (iPhone; iOS 17.6.1; Scale/2.00)`,
+        "Content-Type": "application/json",
+    };
+}
+
+// 抓包里的完整设备指纹，风控会校验
+function securityInfo() {
+    return {
+        appVersion: RISK_VER,
+        channel: 'ios%E5%AE%98%E6%96%B9',
+        deviceUUID: $.devicesn,
+        brand: 'Apple',
+        osVersion: '17.6.1',
+        networkType: 'NETWORK_WIFI',
+        battery: '100',
+        os: 'iOS',
+        isCharging: '4',
+        isSetProxy: 'false',
+        isLBSEnabled: 'false',
+        ip: '192.168.1.1',
+        platform: 'ios',
+        geelyDeviceId: $.devicesn,
+        screenResolution: '1290 * 2796',
+        os_version: '17.6.1',
+        model: 'iPhone 15 Pro Max',
+        isUsingVpn: 'false',
+        isJailbreak: 'false'
+    };
+}
+
+// 对齐抓包里的业务请求头;appVersion 用 RISK_VER 走低版本直连风控分支,无需 X-Ca-* 网关签名
+function likeHeaders(sign) {
+    const userId = likeCfg.userId || getEnv('geely_like_user_id');
+    const txCookie = likeCfg.txCookie || getEnv('geely_like_txcookie');
+    return {
+        ...baseHeaders(),
+        "X-Data-Sign": sign,
+        "Accept": 'application/json',
+        "Content-Type": 'application/json; charset=UTF-8',
+        "useToken": '1',
+        "gl_app_version": RISK_VER,
+        "gl_app_build": '40000133',
+        "gl_dev_id": $.devicesn,
+        "gl_dev_brand": 'Apple',
+        "gl_dev_platform": 'iOS',
+        "gl_os_version": '17.6.1',
+        "gl_dev_model": 'iPhone 15 Pro Max',
+        sweet_security_info: $.toStr(securityInfo()),
+        ...(userId ? {"gl_user_id": String(userId)} : {}),
+        ...(txCookie ? {"txCookie": String(txCookie)} : {}),
+    };
+}
+
+// 从列表接口返回体中提取内容ID(最多取前 3 条,实际只用最新 1 条)
+function extractPosts(resp) {
+    const posts = [];
+    const seen = new Set();
+    function walk(node, depth) {
+        if (!node || typeof node !== 'object' || depth > 7 || posts.length >= 3) return;
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+                const id = item.contentId || item.topicContentId || item.id || item.topicId || item.postId;
+                if (id != null && String(id).length >= 6 && !seen.has(String(id))) {
+                    seen.add(String(id));
+                    posts.push({
+                        id: String(id),
+                        sourceType: item.sourceType || item.contentType || null,
+                        likeFlag: item.likeFlag === true || item.isLike === true
+                    });
+                }
+                walk(item, depth + 1);
+            }
+            return;
+        }
+        for (const k of ['list', 'records', 'dataList', 'rows', 'contentList', 'topics', 'items', 'data', 'result']) {
+            if (node[k] && typeof node[k] === 'object') walk(node[k], depth + 1);
+        }
+    }
+    walk(resp?.data || resp, 0);
+    return posts;
+}
+
+// 只取「最新」板块最新的一条内容(抓包同款 plateContentWithoutUser, channelId=1)
+async function getPostList() {
+    const PLATE_BODY = '{\n  "channelId" : "1",\n  "pageNum" : 1,\n  "pageSize" : 20\n}';
+    const r = await httpRequest({url: 'https://app.geely.com/api/v1/community/channel/plateContentWithoutUser', body: PLATE_BODY, headers: baseHeaders()});
+    const posts = [];
+    for (const p of r?.data?.list || []) {
+        for (const c of p?.plateContent || []) {
+            if (!c?.id || !/^\d{15,20}$/.test(String(c.id))) continue;
+            // 只取 plateType=5 且带 isLike/likeNum 的真实动态;
+            // plateType=6 的老ID(queryDetail 返回 isDeleted=true)与 banner/运营位点赞都会报"动态不存在"
+            if (p.plateType !== 5) continue;
+            if (!('isLike' in c) && !('likeNum' in c)) continue;
+            posts.push({id: String(c.id), sourceType: null, likeFlag: c.isLike === true});
+        }
+    }
+    if (posts.length) {
+        posts.sort((a, b) => b.id.localeCompare(a.id));// 雪花ID越大越新
+        $.log(`内容列表：plateContentWithoutUser 可点赞动态 ${posts.length} 条，最新 ${posts[0].id}`);
+        return posts.slice(0, 12);// 只发 1 个点赞请求;多留几条供挑"未点赞"的动态
+    }
+    // 兜底:H5 列表接口
+    const candidates = [
+        {url: 'https://app.geely.com/api/v2/topicContent/queryByCircleOrTopic', body: {pageSize: 3, pageNum: 1, circleId: '0'}},
+        {url: 'https://app.geely.com/api/v1/community/topicContent/queryPage', body: {pageSize: 3, pageNum: 1, auditStatus: 3}},
+        {url: 'https://app.geely.com/api/v1/community/topic/queryPage', body: {pageSize: 3, pageNum: 1}}
+    ];
+    for (const c of candidates) {
+        const rr = await httpRequest({url: c.url, body: $.toStr(c.body), headers: baseHeaders()});
+        const ps = extractPosts(rr);
+        if (ps.length) {
+            $.log(`内容列表：${c.url.split('/').pop()} H5最新帖子 ${ps[0].id}`);
+            return ps.slice(0, 1);
+        }
+    }
+    return [];
+}
+
+// 每次只发一个请求(点赞是开关式，连发两个会把刚点的赞取消)
+async function doLike(post, sourceType, apiPath = LIKE_APIS[0]) {
+    const {params: p, sign} = makeLikeSign({
+        flag: false,// 抓包: 布尔 false
+        sourceId: String(post.id),
+        sourceType: String(sourceType)// 抓包: 字符串 "2"
+    });
+    const body = $.toStr(p);
+    const headers = likeHeaders(sign);
+    // 抓包里 Content-MD5 为 body 的 MD5 base64,低版本风控分支会用到
+    headers["Content-MD5"] = CryptoJS.enc.Base64.stringify(CryptoJS.MD5(body));
+    return await httpRequest({url: apiPath, body, headers});
+}
+
+// 列表里的 isLike 是缓存值不准,用详情接口读真实点赞状态,只挑未赞的动态(否则 flag:false 会变成取消赞)
+async function pickLikeablePost(posts) {
+    for (const p of posts) {
+        const r = await httpRequest({url: `https://app.geely.com/api/v2/topicContent/queryDetail?id=${p.id}`, headers: baseHeaders()});
+        const d = r?.data;
+        // 详情未回显 id 或已删除 = 无效动态(圈子/运营位),点赞会返回"动态不存在",跳过
+        if (!d || String(d.id) !== String(p.id) || d.isDeleted === true) {
+            $.log(`内容 ${p.id} 非有效动态，跳过`);
+            continue;
+        }
+        if (d.likeFlag === false) return p;
+        if (d.likeFlag === true) $.log(`内容 ${p.id} 已点赞，跳过`);
+    }
+    return posts[0];// 详情都查不到时兜底用最新一条
+}
+
+// 完成「内容点赞」任务：默认只点赞「最新」板块最新的一条未赞动态，只发一个点赞请求
+async function likeContent() {
+    // appVersion 伪装 3.44.9 后,该请求走 app.geely.com 旧风控分支
+    const disabled = likeCfg.disable === true || likeCfg.disable === 'true' || String(getEnv('geely_like_disable') || '') === '1';
+    if (disabled) {
+        $.log('内容点赞：已按配置跳过(geely_like_disable=1)');
+        return false;
+    }
+    const customId = likeCfg.sourceId || getEnv('geely_like_id');
+    let post;
+    if (customId) {
+        post = {id: String(customId), likeFlag: false};
+    } else {
+        if (!$.postList?.length) $.postList = await getPostList();
+        post = await pickLikeablePost($.postList);// 按真实 likeFlag 选未赞的动态
+    }
+    if (!post) {
+        pushMsg('内容点赞：❌未获取到帖子ID，请抓包点赞请求后设置 geely_like_id=sourceId');
+        return false;
+    }
+    const customType = likeCfg.sourceType || getEnv('geely_like_type');
+    let st = Number(customType || 2);// 抓包实测点赞请求 sourceType=2
+    if (!st || isNaN(st)) st = 2;
+    // geely_like_api=0/1/2 手动切换接口做诊断(默认 0=v1 社区业务接口)
+    let ai = Number(likeCfg.api ?? getEnv('geely_like_api') ?? 0);
+    if (isNaN(ai) || ai < 0 || ai >= LIKE_APIS.length) ai = 0;
+    const api = LIKE_APIS[ai];
+    $.log(`点赞请求[${ai}]：${api.replace('https://app.geely.com', '')} 帖子 ${post.id}`);
+    const r = await doLike(post, st, api);
+    // 打印服务端原始响应：判断是"通用成功"(任务未记录)还是真正写入点赞记录,下次排障看这里
+    $.log(`点赞响应：${$.toStr(r)}`);
+    const msg = r?.message || r?.code || '无响应';
+    if (r?.code === 'success' || /成功/.test(msg)) {
+        pushMsg('内容点赞：✅成功');
+        return true;
+    }
+    pushMsg(`内容点赞：❌${msg}，可抓包后设置 geely_like_id / geely_like_type`);
+    return false;
 }
 
 // 累计签到
@@ -141,7 +384,7 @@ async function getSignMsg() {
     _msg = (code == 'success') ? `累计签到：${data?.continuousSignDay}天` : '';
     pushMsg(_msg);
 }
-//能力体
+//能量体
 async function summary() {
     url = `https://app.geely.com/api/v1/growthSystem/energyBody/summary`;
     headers = {
