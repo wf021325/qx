@@ -40,7 +40,7 @@ async function main() {
     intRSA(), intCryptoJS();
     const list = [
         //{"name": "微信端", "node": "wechatMP", "channel": "h5_common", "actID": "53A31cHhhPJ", "playID": "53A3fQm9AM7"},
-        {"name": "APP端", "node": "Amap", "channel": "amap", "actID": "5Xb6fVQMzVS", "playID": "5Xb6fVEpEXs"}//,
+        {"name": "APP端", "node": "Amap", "channel": "amap", "actID": "5Xb6fVEpEXs", "playID": "5Xb6fVQMzVS"}//,
         //{"name": "支付宝", "node": "alipayMini", "channel": "alipay_mini", "actID": "53wHnt77TQ5", "playID": "53wHtx24q7u"}
     ];
     for (const index of list) {
